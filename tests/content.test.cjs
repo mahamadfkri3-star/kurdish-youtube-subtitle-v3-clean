@@ -5,7 +5,8 @@ const vm = require("node:vm");
 
 const script = fs.readFileSync(require.resolve("../extension/content.js"), "utf8");
 
-function setup() {
+function setup(runtime) {
+  const events = {};
   let tick;
   let segments = [];
   const initialDisplays = [];
@@ -23,6 +24,7 @@ function setup() {
 
   let player = makePlayer();
   const document = {
+    addEventListener(name, handler) { events[name] = handler; },
     querySelector: selector => selector === "#movie_player" ? player : null,
     querySelectorAll: selector => selector === ".ytp-caption-segment" ? segments : [],
     getElementById: id => player.children.find(child => child.id === id),
@@ -30,6 +32,7 @@ function setup() {
   };
 
   vm.runInNewContext(script, {
+    chrome: { runtime },
     document,
     getComputedStyle: element => element.style,
     setInterval(callback) { tick = callback; }
@@ -37,6 +40,7 @@ function setup() {
 
   return {
     initialDisplays,
+    events,
     get children() { return player.children; },
     replacePlayer() { player = makePlayer(); },
     poll(...texts) {
@@ -95,4 +99,55 @@ test("replacement player displays an unchanged caption immediately", () => {
   assert.equal(page.children.length, 1);
   assert.equal(overlay.textContent, "Still here");
   assert.equal(overlay.style.display, "block");
+});
+
+function connectedPage() {
+  const messages = [];
+  const page = setup({
+    id: "test",
+    sendMessage({ text }) {
+      const reply = Promise.withResolvers();
+      messages.push({ text, ...reply });
+      return reply.promise;
+    }
+  });
+  return { page, messages };
+}
+
+test("one message per caption, late replies ignored, RTL survives player replacement", async () => {
+  const { page, messages } = connectedPage();
+  const overlay = page.poll("First");
+  page.poll("First");
+  page.poll("Second");
+  assert.deepEqual(messages.map(m => m.text), ["First", "Second"]);
+  messages[1].resolve("دووەم");
+  await messages[1].promise;
+  messages[0].resolve("یەکەم");
+  await messages[0].promise;
+  assert.equal(overlay.textContent, "دووەم");
+  assert.equal(overlay.dir, "rtl");
+  page.replacePlayer();
+  assert.equal(page.poll("Second").textContent, "دووەم");
+  assert.equal(messages.length, 2);
+  assert.equal(page.poll("Next").dir, "ltr");
+});
+
+test("seek, navigation and disappearance invalidate replies even for repeated text", async () => {
+  for (const event of ["seeking", "yt-navigate-start", "disappear"]) {
+    const { page, messages } = connectedPage();
+    const overlay = page.poll("Again");
+    if (event === "disappear") page.poll();
+    else page.events[event]();
+    assert.equal(overlay.style.display, "none");
+    assert.equal(messages[1].text, "");
+    if (event === "yt-navigate-start") {
+      page.poll("Again");
+      assert.equal(overlay.textContent, "");
+      page.events["yt-navigate-finish"]();
+    }
+    page.poll("Again");
+    messages[0].resolve("کۆن");
+    await messages[0].promise;
+    assert.equal(overlay.textContent, "Again");
+  }
 });

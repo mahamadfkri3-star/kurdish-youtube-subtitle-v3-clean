@@ -70,22 +70,55 @@ function ensureOverlay() {
   return overlay;
 }
 
-function checkCaption() {
-  const caption = getYouTubeCaption();
-  const overlay = ensureOverlay();
+let current = "";
+let translated = "";
+let revision = 0;
+let navigating = false;
 
-  if (!overlay) {
-    return;
-  }
-
-  if (overlay.textContent !== caption) {
-    overlay.textContent = caption;
-  }
-
-  const display = caption ? "block" : "none";
-  if (overlay.style.display !== display) {
-    overlay.style.display = display;
-  }
+function render(overlay) {
+  const text = translated || current;
+  const direction = translated ? "rtl" : "ltr";
+  const display = text ? "block" : "none";
+  if (overlay.dir !== direction) overlay.dir = direction;
+  if (overlay.textContent !== text) overlay.textContent = text;
+  if (overlay.style.display !== display) overlay.style.display = display;
 }
 
+function updateCaption(text) {
+  if (current === text) return;
+  current = text;
+  translated = "";
+  const id = ++revision;
+  if (!globalThis.chrome?.runtime?.id) return;
+  chrome.runtime.sendMessage({ type: "caption", text }).then(result => {
+    if (id !== revision || !result || getYouTubeCaption() !== text) return;
+    translated = result;
+    checkCaption();
+  }).catch(() => {}); // Keep English when the worker is unavailable.
+}
+
+function checkCaption() {
+  const player = getPlayer();
+  const seeking = player?.querySelector?.("video")?.seeking;
+  updateCaption(player && !navigating && !seeking ? getYouTubeCaption() : "");
+  const overlay = player ? ensureOverlay() : document.getElementById("kys-v3-overlay");
+  if (overlay) render(overlay);
+}
+
+function clearCaption() {
+  updateCaption("");
+  const overlay = document.getElementById("kys-v3-overlay");
+  if (overlay) render(overlay);
+}
+
+document.addEventListener?.("yt-navigate-start", () => {
+  navigating = true;
+  clearCaption();
+});
+document.addEventListener?.("yt-navigate-finish", () => {
+  navigating = false;
+  clearCaption();
+});
+document.addEventListener?.("seeking", clearCaption, true);
+globalThis.addEventListener?.("pagehide", clearCaption);
 setInterval(checkCaption, 100);
