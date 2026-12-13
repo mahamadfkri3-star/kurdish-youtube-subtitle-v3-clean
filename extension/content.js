@@ -1,7 +1,3 @@
-console.log("[KYS V3] content script loaded");
-
-let lastCaption = "";
-
 function normalizeText(text) {
   return String(text || "")
     .replace(/\s+/g, " ")
@@ -51,6 +47,7 @@ function ensureOverlay() {
   overlay.id = "kys-v3-overlay";
 
   Object.assign(overlay.style, {
+    display: "none",
     position: "absolute",
     left: "50%",
     bottom: "12%",
@@ -81,23 +78,14 @@ function checkCaption() {
     return;
   }
 
-  if (!caption) {
-    overlay.textContent = "";
-    overlay.style.display = "none";
-    lastCaption = "";
-    return;
+  if (overlay.textContent !== caption) {
+    overlay.textContent = caption;
   }
 
-  if (caption === lastCaption) {
-    return;
+  const display = caption ? "block" : "none";
+  if (overlay.style.display !== display) {
+    overlay.style.display = display;
   }
-
-  lastCaption = caption;
-
-  console.log("[KYS V3 CC]", caption);
-
-  overlay.textContent = caption;
-  overlay.style.display = "block";
 }
 
 setInterval(checkCaption, 100);
