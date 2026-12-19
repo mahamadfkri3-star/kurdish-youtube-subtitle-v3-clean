@@ -43,7 +43,8 @@ if (require.main === module) {
   const translate = createTranslator({
     key: env.GEMINI_API_KEY,
     model: env.GEMINI_MODEL,
-    rpm: Number(env.RPM ?? 12)
+    rpm: Number(env.RPM ?? 12),
+    diagnostics: process.env.KYS_DIAGNOSTICS === "1"
   });
   createServer(translate).listen(8787, "127.0.0.1", () => {
     console.log("Listening on http://127.0.0.1:8787");
