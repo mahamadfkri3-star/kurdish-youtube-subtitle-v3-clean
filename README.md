@@ -95,3 +95,53 @@ English CC for 60–90 seconds. Observe transitions, rapid captions, natural
 pauses, CC toggle, seeking, and video navigation. Compare queue wait and
 provider latency separately; check that 429 cooldown is respected. Do not
 raise RPM to compensate for lag. Run `node --test` before live validation.
+
+## Phase 2.2A native acquisition
+
+Chrome runs native.js in the YouTube page world at document start. It observes
+page fetch and XMLHttpRequest traffic for same-origin /api/timedtext. It reads
+a fetch clone or the completed XHR and never retries or issues a request.
+The private cache has no connection to the isolated DOM translator. This
+phase does not change subtitle timing or reduce provider latency.
+
+Only desktop watch pages with a matching player video and identifiable
+active English track qualify. The observer checks video, language, kind
+and URL track name against the request and final response. It rejects
+translated tracks and ambiguous identities. Each session owns one sorted
+JSON3 snapshot (milliseconds, at most 20,000 cues and one million normalized
+text characters). A changed snapshot replaces the previous one. Segments
+are joined within each event. Rolling ASR events are not stitched together.
+Navigation and seeking discard the snapshot. The observer rechecks the
+player, media, CC state and track at response time and every 250 ms while
+a session exists. A fresh native response is required after invalidation.
+
+### Windows offline check and manual Chrome validation
+
+From the repository root in PowerShell with Node 24, run:
+
+```powershell
+node --test tests/content.test.cjs tests/translation.test.cjs tests/native.test.cjs
+git status --short --branch
+```
+
+1. Leave the translation server stopped for the acquisition check. Load
+   or reload the unpacked extension folder at chrome://extensions. Refresh
+   a desktop YouTube watch tab with CC initially off.
+2. In DevTools select the top page context, enable Verbose console output
+   and run `globalThis.KYS_NATIVE_DIAGNOSTICS = true`. This flag is separate
+   from worker diagnostics. Enable it again after a full reload.
+3. Filter Network by timedtext. Turn on English CC. Look for
+   native_response_detected, caption_track_acquired and parsed_cue_count.
+   Compare initiators with the extension disabled. The wrapper may appear
+   in the stack above a YouTube caller. There should be no independent
+   extension request. The zero counter describes the observer's own sends,
+   not a measurement of all browser traffic. Never share URLs or HAR files.
+4. Switch English tracks, try a non-English track, seek, toggle CC and
+   navigate between videos. Check for rejected mismatches. Repeated
+   identical payloads in one session should yield cache_hit and
+   duplicate_response_ignored if YouTube sends them again. Disable logs
+   with `globalThis.KYS_NATIVE_DIAGNOSTICS = false`.
+5. A missing player API, early request, cached playback, unsupported
+   format or absent fresh response can leave the cache empty. Only the
+   existing DOM fallback then operates. With the server stopped, English
+   fallback is expected. Automated tests exercise Sorani with mocks.
