@@ -30,7 +30,47 @@
     return JSON.stringify([video, lang, kind, name]);
   }
 
-  function current() {
+  // The UI list can omit tracks. Independently verify the video-bound inventory.
+  function uniqueTrack(list, video, lang, kind, trace) {
+    if (!Array.isArray(list)) return;
+    let match;
+    for (const item of list) {
+      if (typeof item?.languageCode !== "string" || !item.languageCode) return;
+      if (item.languageCode.toLowerCase() !== lang.toLowerCase()) continue;
+      const type = item.kind ?? "";
+      if (type !== "" && type !== "asr") return;
+      // Even a different kind must agree with its own identifiers.
+      const expected = (type === "asr" ? "a." : ".") + lang;
+      const key = JSON.stringify([video, lang, type, ""]);
+      if (item.languageCode !== lang || item.translationLanguage ||
+          (item.kind == null && !item.baseUrl && !item.vssId) ||
+          (item.vssId && item.vssId !== expected) ||
+          (item.baseUrl && identity(new URL(item.baseUrl)) !== key) ||
+          (item.name && !item.baseUrl)) return;
+      if (type !== kind) continue;
+      if (match) {
+        if (trace) report("ambiguous_track_identity");
+        return;
+      }
+      match = item;
+    }
+    return match;
+  }
+
+  function fallbackIdentity(player, video, track, trace) {
+    const { languageCode: lang, kind } = track;
+    if (track.name || (kind !== "" && kind !== "asr")) return;
+    const visible = uniqueTrack(player.getOption("captions", "tracklist"), video, lang, kind, trace);
+    if (!visible) return;
+    const response = player.getPlayerResponse();
+    if (response?.videoDetails?.videoId !== video) return;
+    const inventory = response.captions?.playerCaptionsTracklistRenderer?.captionTracks;
+    const full = uniqueTrack(inventory, video, lang, kind, trace);
+    if (!full || (!full.baseUrl && !full.vssId)) return;
+    return JSON.stringify([visible.vssId, !!visible.baseUrl, full.vssId, !!full.baseUrl]);
+  }
+
+  function current(trace) {
     try {
       const player = document.querySelector("#movie_player");
       const track = player?.getOption("captions", "track");
@@ -49,14 +89,17 @@
         const base = track.baseUrl ? new URL(track.baseUrl) : null;
         const name = base ? field(base.searchParams, "name") : "";
         const key = JSON.stringify([video, lang, kind, name]);
-        const valid = base ? identity(base) === key &&
+        const missing = !base && !id;
+        if (missing && trace) trace.fallback = true;
+        const evidence = missing && fallbackIdentity(player, video, track, trace);
+        const strict = base ? identity(base) === key &&
           (!id || id === canonical || (name && id.startsWith(canonical + "."))) :
           !track.name && id === canonical;
-        if (valid && (kind === "" || kind === "asr") && /^en(?:-[a-z0-9]+)*$/i.test(lang)) {
+        if ((strict || evidence) && (kind === "" || kind === "asr") && /^en(?:-[a-z0-9]+)*$/i.test(lang)) {
           if (session?.player !== player || session.media !== media ||
-              session.key !== key || session.id !== id) {
+              session.key !== key || session.id !== id || session.evidence !== evidence) {
             reset();
-            session = { player, media, key, id };
+            session = { player, media, key, id, evidence };
           }
           return session;
         }
@@ -72,7 +115,12 @@
       const url = new URL(raw, location.href);
       if (url.origin !== location.origin || url.pathname !== "/api/timedtext") return;
       const key = identity(url);
-      const owner = current();
+      const trace = {};
+      const owner = current(trace);
+      if (trace.fallback) {
+        report("missing_track_identity_metadata");
+        report(owner && owner.key === key ? "fallback_identity_accepted" : "fallback_identity_rejected");
+      }
       return { key, owner: owner?.key === key ? owner : undefined };
     } catch { report("invalid_response"); }
   }
@@ -80,8 +128,9 @@
   function matches(ticket, finalUrl) {
     report("native_response_detected");
     report("extension_timedtext_requests", 0);
-    if (ticket.owner && ticket.owner === current() && ticket.key === ticket.owner.key &&
+    if (ticket.owner && ticket.owner === current({}) && ticket.key === ticket.owner.key &&
         identity(new URL(finalUrl)) === ticket.key) return true;
+    if (ticket.owner?.evidence) report("fallback_identity_rejected");
     report("video_or_track_mismatch");
     return false;
   }

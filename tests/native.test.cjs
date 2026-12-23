@@ -16,7 +16,8 @@ function setup() {
   };
   function replace() {
     state.player = {
-      getOption: () => state.track,
+      getOption: (_, option) => option === "tracklist" ? state.list : state.track,
+      getPlayerResponse: () => state.response,
       getVideoData: () => ({ video_id: state.video }),
       querySelector: selector => selector === "video" ? state.media : { getAttribute: () => state.cc }
     };
@@ -185,3 +186,100 @@ test("named tracks require matching URL names at request and response time", asy
   await flush();
   assert.ok(page.peek());
 });
+
+function sparse() {
+  const fixture = setup();
+  const { state } = fixture;
+  state.track = { languageCode: "en", kind: "" };
+  state.list = [{ ...state.track }];
+  state.inventory = [{ languageCode: "en", baseUrl: url, vssId: ".en",
+    name: { simpleText: "PRIVATE" } }];
+  state.response = { videoDetails: { videoId: "one" },
+    captions: { playerCaptionsTracklistRenderer: { captionTracks: state.inventory } } };
+  return fixture;
+}
+
+test("sparse selection uses corroborated identity with sanitized duplicate diagnostics", async () => {
+  const { page, state, count, logs, requests } = sparse();
+  state.inventory.push({ languageCode: "en", kind: "asr", vssId: "a.en" });
+  await page.fetch(url);
+  await flush();
+  assert.ok(page.peek());
+  await page.fetch(url);
+  await flush();
+  assert.deepEqual(requests, [url, url]);
+  for (const event of ["missing_track_identity_metadata", "fallback_identity_accepted",
+    "extension_timedtext_requests"]) assert.equal(count(event), 2);
+  for (const event of ["caption_track_acquired", "parsed_cue_count", "duplicate_response_ignored"])
+    assert.equal(count(event), 1);
+  assert.ok(logs.every(([prefix, event, n]) => prefix === "[KYS native]" &&
+    /^[a-z_]+$/.test(event) && n === (event === "extension_timedtext_requests" ? 0 : 1)));
+  assert.doesNotMatch(JSON.stringify(logs), /PRIVATE|TOKEN|https|secret|phrase|sig=|pot=/);
+});
+
+for (const [reason, change] of Object.entries({
+  "missing list": s => s.list = undefined,
+  "missing kind": s => delete s.list[0].kind,
+  "missing inventory": s => s.response = undefined,
+  "weak inventory": s => s.inventory[0] = { ...s.track },
+  "ambiguous visible": s => s.list.push({ ...s.track }),
+  "ambiguous hidden": s => s.inventory.push({ ...s.inventory[0] }),
+  "named selection": s => s.track.name = "PRIVATE",
+  "named list": s => s.list[0].name = "PRIVATE",
+  "named inventory": s => s.inventory[0].baseUrl += "&name=PRIVATE",
+  "translated inventory": s => s.inventory[0].baseUrl += "&tlang=en",
+  "translated list": s => s.list[0].translationLanguage = {},
+  "wrong inventory video": s => s.response.videoDetails.videoId = "two",
+  "conflicting ID": s => s.list[0].vssId = "a.en",
+  "conflicting URL": s => s.inventory[0].baseUrl += "&kind=asr",
+  "wrong kind": s => s.track.kind = "asr"
+})) {
+  test("sparse selection rejects " + reason, async () => {
+    const { state, page, requests, logs, count } = sparse();
+    change(state);
+    const pending = page.fetch(url);
+    // A valid selection at response time cannot rescue an invalid request.
+    const { track, list, response } = sparse().state;
+    Object.assign(state, { track, list, response });
+    await pending;
+    await flush();
+    assert.equal(page.peek(), undefined);
+    assert.equal(count("fallback_identity_rejected"), 1);
+    if (reason.startsWith("ambiguous")) assert.equal(count("ambiguous_track_identity"), 1);
+    assert.deepEqual(requests, [url]);
+    assert.doesNotMatch(JSON.stringify(logs), /PRIVATE|TOKEN|https|secret|phrase/);
+  });
+}
+
+test("sparse ASR requires explicit ASR on both request and response", async () => {
+  const { state, page, count } = sparse();
+  state.track.kind = state.list[0].kind = "asr";
+  state.inventory[0] = { ...state.track, vssId: "a.en" };
+  const asr = url + "&kind=asr";
+  await page.fetch(asr);
+  state.finalUrl = asr;
+  for (const address of [url, asr + "&name=x", asr + "&tlang=en", asr.replace("one", "two")])
+    await page.fetch(address);
+  await flush();
+  assert.equal(count("video_or_track_mismatch"), 5);
+  assert.equal(page.peek(), undefined);
+  await page.fetch(asr);
+  await flush();
+  assert.ok(page.peek());
+});
+
+for (const action of ["track", "inventory", "player", "navigation", "seek"]) {
+  test("pending sparse response invalidated by " + action, async () => {
+    const { page, state, emit, replace, count } = sparse();
+    const pending = page.fetch(url);
+    if (action === "track") state.track.kind = "asr";
+    if (action === "inventory") state.inventory.push({ ...state.inventory[0] });
+    if (action === "player") replace();
+    if (action === "navigation") { emit("yt-navigate-start"); emit("yt-navigate-finish"); }
+    if (action === "seek") emit("seeking");
+    await pending;
+    await flush();
+    assert.equal(count("fallback_identity_rejected"), 1);
+    assert.equal(page.peek(), undefined);
+  });
+}
