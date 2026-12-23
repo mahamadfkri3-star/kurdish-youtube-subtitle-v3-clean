@@ -468,3 +468,94 @@ test("slow Blob cannot replace a newer valid response in the same session", asyn
   assert.equal(fixture.count("caption_track_acquired"), 1);
   assert.equal(fixture.count("stale_response_ignored"), 1);
 });
+
+const untimed = { tStartMs: 100, segs: [{ utf8: "private untimed text" }] };
+
+test("manual English XHR keeps explicit timings and counts omitted durations separately from controls", () => {
+  const fixture = sparse();
+  const { page, logs, requests, count } = fixture;
+  const payload = JSON.stringify({ wireMagic: "pb3", events: [
+    untimed, { id: 1, wpWinPosId: 0 }, cue, { segs: [] },
+    { ...untimed, tStartMs: 400, aAppend: 1, wWinId: 1 },
+    { aAppend: 1, segs: [{ utf8: "\n" }] },
+    { tStartMs: "0", dDurationMs: "250", segs: [{ utf8: "first" }] },
+    { ...untimed, tStartMs: 2000 }
+  ] });
+  sendXHR(fixture, "text", payload);
+  assert.deepEqual(JSON.parse(JSON.stringify(page.peek() ?? null)), [
+    { startMs: 0, durationMs: 250, text: "first" },
+    { startMs: 300, durationMs: 1200, text: "secret phrase" }
+  ]);
+  assert.deepEqual(requests, [url]);
+  assert.equal(count("fallback_identity_accepted"), 1);
+  assert.equal(count("invalid_response"), 0);
+  assert.equal(count("caption_track_acquired"), 1);
+  for (const [name, value] of Object.entries({
+    extension_timedtext_requests: 0, accepted_cue_count: 2, parsed_cue_count: 2,
+    skipped_missing_duration_count: 3, skipped_non_text_count: 1, skipped_blank_count: 2
+  })) {
+    assert.deepEqual(logs.filter(([, event]) => event === name), [["[KYS native]", name, value]]);
+  }
+  assert.doesNotMatch(JSON.stringify(logs), /untimed|private|token|https|secret|phrase|first|sig=|pot=/i);
+});
+
+test("only durationless text and controls reject without replacing a valid snapshot", () => {
+  const fixture = sparse();
+  const { page, logs, count } = fixture;
+  sendXHR(fixture, "json", pb3);
+  const saved = page.peek();
+  assert.ok(saved);
+  logs.length = 0;
+  sendXHR(fixture, "json", { events: [untimed, { wpWinPosId: 0 }, untimed, { segs: [] }] });
+  assert.equal(page.peek(), saved);
+  assert.equal(count("invalid_response"), 1);
+  assert.equal(count("no_usable_cues"), 1);
+  assert.equal(count("caption_track_acquired"), 0);
+  assert.ok(logs.some(([, event, n]) => event === "accepted_cue_count" && n === 0));
+  assert.ok(logs.some(([, event, n]) => event === "skipped_missing_duration_count" && n === 2));
+});
+
+test("omitted duration does not affect duplicate detection across fetch and XHR", async () => {
+  const fixture = sparse();
+  const { state, page, count, requests } = fixture;
+  state.body = JSON.stringify({ events: [cue, untimed] });
+  await page.fetch(url);
+  await flush();
+  const saved = page.peek();
+  assert.equal(saved?.length, 1);
+  sendXHR(fixture, "json", { events: [cue] });
+  assert.equal(page.peek(), saved);
+  assert.equal(count("duplicate_response_ignored"), 1);
+  assert.equal(count("caption_track_acquired"), 1);
+  assert.deepEqual(requests, [url, url]);
+});
+
+test("skipped text still counts towards the aggregate text budget", () => {
+  const fixture = setup();
+  const long = { ...untimed, segs: [{ utf8: "x".repeat(10000) }] };
+  sendXHR(fixture, "json", { events: [cue, ...Array(100).fill(long)] });
+  assert.equal(fixture.count("total_text_limit"), 1);
+  assert.equal(fixture.page.peek(), undefined);
+});
+
+test("a missing duration cannot mask malformed text or explicit invalid durations", () => {
+  const fixture = setup();
+  for (const dDurationMs of [null, -1, "", false, 0]) {
+    sendXHR(fixture, "json", { events: [cue, untimed, { ...untimed, dDurationMs }] });
+  }
+  sendXHR(fixture, "json", { events: [cue, { ...untimed, segs: [null] }] });
+  assert.equal(fixture.count("invalid_duration_ms"), 4);
+  assert.equal(fixture.count("zero_duration_ms"), 1);
+  assert.equal(fixture.count("invalid_segment_text"), 1);
+  assert.equal(fixture.count("accepted_cue_count"), 0);
+  assert.equal(fixture.page.peek(), undefined);
+});
+
+test("a cue cannot borrow timing from its prototype", () => {
+  const fixture = setup();
+  const inherited = Object.assign(Object.create({ dDurationMs: 999 }), untimed);
+  sendXHR(fixture, "json", { events: [inherited, cue] });
+  assert.equal(fixture.page.peek()?.length, 1);
+  assert.equal(fixture.page.peek()[0].startMs, 300);
+  assert.equal(fixture.count("skipped_missing_duration_count"), 1);
+});

@@ -159,10 +159,16 @@
     if (data.events.length > MAX_CUES * 2) return invalid("event_count_limit");
     const cues = [];
     let size = 0;
+    let nonText = 0;
+    let blank = 0;
+    let missingDuration = 0;
     for (const event of data.events) {
       if (!event || typeof event !== "object" || Array.isArray(event)) return invalid("invalid_event");
       const { segs } = event;
-      if (segs === undefined) continue; // Window definitions.
+      if (segs === undefined) {
+        nonText++; // Window definitions and other control events.
+        continue;
+      }
       if (!Array.isArray(segs)) return invalid("invalid_segments");
       if (segs.length > 4096) return invalid("segment_count_limit");
       let raw = "";
@@ -172,21 +178,37 @@
         raw += segment.utf8;
       }
       const text = raw.replace(/\s+/g, " ").trim();
-      if (!text) continue;
+      if (!text) {
+        blank++;
+        continue;
+      }
+      // Bound all normalized text, including events we cannot cache.
+      size += text.length;
+      if (size > 1000000) return invalid("total_text_limit");
+
+      // Only an omitted JSON field is skippable. Never infer an end from
+      // another event or inherit timing from the page's object prototype.
+      if (!Object.hasOwn(event, "dDurationMs")) {
+        missingDuration++;
+        continue;
+      }
+      if (!Object.hasOwn(event, "tStartMs") || event.tStartMs === undefined) return invalid("missing_start_ms");
       const startMs = milliseconds(event.tStartMs);
       const durationMs = milliseconds(event.dDurationMs);
-      if (startMs === undefined) return invalid("missing_start_ms");
       if (!Number.isSafeInteger(startMs) || startMs < 0) return invalid("invalid_start_ms");
       if (durationMs === undefined) return invalid("missing_duration_ms");
       if (!Number.isSafeInteger(durationMs) || durationMs < 0) return invalid("invalid_duration_ms");
       if (durationMs === 0) return invalid("zero_duration_ms");
       if (!Number.isSafeInteger(startMs + durationMs)) return invalid("cue_end_overflow");
-      size += text.length;
-      if (size > 1000000) return invalid("total_text_limit");
       if (cues.length >= MAX_CUES) return invalid("cue_count_limit");
       cues.push({ startMs, durationMs, text });
     }
-    if (!cues.length) return invalid("no_text_cues");
+    if (!cues.length && !missingDuration) return invalid("no_text_cues");
+    report("accepted_cue_count", cues.length);
+    if (nonText) report("skipped_non_text_count", nonText);
+    if (blank) report("skipped_blank_count", blank);
+    if (missingDuration) report("skipped_missing_duration_count", missingDuration);
+    if (!cues.length) return invalid("no_usable_cues");
     return cues.sort((a, b) => a.startMs - b.startMs);
   }
 
