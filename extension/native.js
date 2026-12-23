@@ -99,7 +99,7 @@
           if (session?.player !== player || session.media !== media ||
               session.key !== key || session.id !== id || session.evidence !== evidence) {
             reset();
-            session = { player, media, key, id, evidence };
+            session = { player, media, key, id, evidence, received: 0, accepted: 0 };
           }
           return session;
         }
@@ -122,50 +122,87 @@
         report(owner && owner.key === key ? "fallback_identity_accepted" : "fallback_identity_rejected");
       }
       return { key, owner: owner?.key === key ? owner : undefined };
-    } catch { report("invalid_response"); }
+    } catch { invalid("invalid_request_identity"); }
   }
 
   function matches(ticket, finalUrl) {
     report("native_response_detected");
     report("extension_timedtext_requests", 0);
-    if (ticket.owner && ticket.owner === current({}) && ticket.key === ticket.owner.key &&
-        identity(new URL(finalUrl)) === ticket.key) return true;
+    try {
+      if (ticket.owner && ticket.owner === current({}) && ticket.key === ticket.owner.key &&
+          identity(new URL(finalUrl)) === ticket.key) {
+        // Fetch clones and Blobs can finish reading out of response order.
+        ticket.order = ++ticket.owner.received;
+        return true;
+      }
+    } catch { return invalid("invalid_response_identity"); }
     if (ticket.owner?.evidence) report("fallback_identity_rejected");
     report("video_or_track_mismatch");
     return false;
   }
 
+  // Only fixed event names reach diagnostics, never exceptions or response fields.
+  function invalid(reason) {
+    report("invalid_response");
+    report(reason);
+  }
+
+  // Protobuf JSON can encode integer fields as decimal strings. Never coerce
+  // blanks, fractions, signs, exponents or non-scalar values to milliseconds.
+  function milliseconds(value) {
+    if (typeof value === "string" && /^(?:0|[1-9][0-9]{0,15})$/.test(value)) return Number(value);
+    return value;
+  }
+
   function parse(data) {
-    if (!Array.isArray(data?.events) || data.events.length > MAX_CUES * 2) return;
+    if (!Array.isArray(data?.events)) return invalid("invalid_events");
+    if (data.events.length > MAX_CUES * 2) return invalid("event_count_limit");
     const cues = [];
     let size = 0;
     for (const event of data.events) {
-      const { tStartMs: startMs, dDurationMs: durationMs, segs } = event;
+      if (!event || typeof event !== "object" || Array.isArray(event)) return invalid("invalid_event");
+      const { segs } = event;
       if (segs === undefined) continue; // Window definitions.
-      if (!Array.isArray(segs) || segs.length > 4096) return;
+      if (!Array.isArray(segs)) return invalid("invalid_segments");
+      if (segs.length > 4096) return invalid("segment_count_limit");
       let raw = "";
       for (const segment of segs) {
-        if (typeof segment.utf8 !== "string") return;
+        if (typeof segment?.utf8 !== "string") return invalid("invalid_segment_text");
+        if (raw.length + segment.utf8.length > 16384) return invalid("cue_text_limit");
         raw += segment.utf8;
-        if (raw.length > 16384) return;
       }
       const text = raw.replace(/\s+/g, " ").trim();
       if (!text) continue;
+      const startMs = milliseconds(event.tStartMs);
+      const durationMs = milliseconds(event.dDurationMs);
+      if (startMs === undefined) return invalid("missing_start_ms");
+      if (!Number.isSafeInteger(startMs) || startMs < 0) return invalid("invalid_start_ms");
+      if (durationMs === undefined) return invalid("missing_duration_ms");
+      if (!Number.isSafeInteger(durationMs) || durationMs < 0) return invalid("invalid_duration_ms");
+      if (durationMs === 0) return invalid("zero_duration_ms");
+      if (!Number.isSafeInteger(startMs + durationMs)) return invalid("cue_end_overflow");
       size += text.length;
-      if (!Number.isSafeInteger(startMs) || startMs < 0 ||
-          !Number.isSafeInteger(durationMs) || durationMs <= 0 ||
-          !Number.isSafeInteger(startMs + durationMs) ||
-          size > 1000000 || cues.length >= MAX_CUES) return;
+      if (size > 1000000) return invalid("total_text_limit");
+      if (cues.length >= MAX_CUES) return invalid("cue_count_limit");
       cues.push({ startMs, durationMs, text });
     }
-    if (cues.length) return cues.sort((a, b) => a.startMs - b.startMs);
+    if (!cues.length) return invalid("no_text_cues");
+    return cues.sort((a, b) => a.startMs - b.startMs);
   }
 
-  function ingest(owner, body) {
+  function ingest(ticket, body) {
+    const { owner, order } = ticket;
     if (owner !== current()) return report("video_or_track_mismatch");
-    if (typeof body === "string" && body.length > MAX_BODY) return report("invalid_response");
-    const cues = parse(typeof body === "string" ? JSON.parse(body) : body);
-    if (!cues) return report("invalid_response");
+    if (order < owner.accepted) return report("stale_response_ignored");
+    if (typeof body === "string") {
+      if (body.length > MAX_BODY) return invalid("body_size_limit");
+      if (!body.length) return invalid("empty_response");
+      try { body = JSON.parse(body.replace(/^\uFEFF/, "")); }
+      catch { return invalid("json_parse_failed"); }
+    }
+    const cues = parse(body);
+    if (!cues) return;
+    owner.accepted = order;
     const cached = owner.cues;
     if (cached) {
       report("cache_hit");
@@ -178,7 +215,14 @@
     report("parsed_cue_count", cues.length);
   }
 
-  function invalid() { report("invalid_response"); }
+  function ingestBytes(ticket, buffer) {
+    if (!(buffer instanceof ArrayBuffer)) return invalid("invalid_binary_response");
+    if (buffer.byteLength > MAX_BODY) return invalid("body_size_limit");
+    let text;
+    try { text = new TextDecoder("utf-8", { fatal: true }).decode(buffer); }
+    catch { return invalid("utf8_decode_failed"); }
+    ingest(ticket, text);
+  }
 
   const fetchPage = globalThis.fetch;
   if (fetchPage) {
@@ -187,11 +231,48 @@
       const pending = Reflect.apply(fetchPage, this, arguments);
       if (ticket) pending.then(async response => {
         if (!matches(ticket, response.url)) return;
-        if (!response.ok || Number(response.headers.get("content-length")) > MAX_BODY) return invalid();
-        ingest(ticket.owner, await response.clone().text());
-      }, invalid).catch(invalid);
+        if (!response.ok) return invalid("http_error");
+        if (Number(response.headers.get("content-length")) > MAX_BODY) return invalid("body_size_limit");
+        ingest(ticket, await response.clone().text());
+      }, () => invalid("fetch_failed")).catch(() => invalid("response_read_failed"));
       return pending;
     };
+  }
+
+  async function receiveXHR(xhr, ticket, event) {
+    try {
+      if (!matches(ticket, xhr.responseURL)) return;
+      if (xhr.status !== 200) return invalid("http_error");
+      if (event.loaded > MAX_BODY || Number(xhr.getResponseHeader?.("content-length")) > MAX_BODY)
+        return invalid("body_size_limit");
+      const type = xhr.responseType;
+      if (!type || type === "text") {
+        report("xhr_response_text");
+        return ingest(ticket, xhr.responseText);
+      }
+      if (type === "json") {
+        report("xhr_response_json");
+        // XHR exposes null for both malformed JSON and a JSON null.
+        const data = xhr.response;
+        if (data == null) return invalid("xhr_json_unavailable");
+        if (typeof data === "string") return invalid("invalid_events");
+        return ingest(ticket, data);
+      }
+      if (type === "arraybuffer") {
+        report("xhr_response_arraybuffer");
+        return ingestBytes(ticket, xhr.response);
+      }
+      if (type === "blob") {
+        report("xhr_response_blob");
+        const blob = xhr.response;
+        if (!(blob instanceof Blob)) return invalid("invalid_binary_response");
+        if (blob.size > MAX_BODY) return invalid("body_size_limit");
+        // Capture the completed response before yielding. ingest rechecks
+        // the original session after the asynchronous read.
+        return ingestBytes(ticket, await blob.arrayBuffer());
+      }
+      invalid("unsupported_response_type");
+    } catch { invalid("response_read_failed"); }
   }
 
   const proto = globalThis.XMLHttpRequest?.prototype;
@@ -205,15 +286,7 @@
       listeners.delete(this);
       const ticket = begin(url);
       if (ticket) {
-        const receive = () => {
-          try {
-            if (!matches(ticket, this.responseURL)) return;
-            if (this.status !== 200) return invalid();
-            if (this.responseType === "json") ingest(ticket.owner, this.response);
-            else if (!this.responseType || this.responseType === "text") ingest(ticket.owner, this.responseText);
-            else invalid();
-          } catch { invalid(); }
-        };
+        const receive = event => receiveXHR(this, ticket, event);
         listeners.set(this, receive);
         this.addEventListener("load", receive, { once: true });
       }

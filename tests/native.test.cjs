@@ -25,16 +25,17 @@ function setup() {
   replace();
   class XHR extends EventTarget {
     open(method, address) { this.responseURL = address; }
+    getResponseHeader(name) { return name === "content-length" ? state.contentLength : null; }
     send() {
       requests.push(this.responseURL);
       this.status = state.status;
       this.responseText = state.body;
       this.response = state.body;
-      this.dispatchEvent(new Event("load"));
+      this.dispatchEvent(Object.assign(new Event("load"), { loaded: state.loaded }));
     }
   }
   const page = {
-    URL, XMLHttpRequest: XHR, KYS_NATIVE_DIAGNOSTICS: true,
+    URL, ArrayBuffer, Blob, TextDecoder, XMLHttpRequest: XHR, KYS_NATIVE_DIAGNOSTICS: true,
     location: new URL("https://www.youtube.com/watch?v=one"),
     console: { debug: (...args) => logs.push(args) },
     setInterval: fn => { state.poll = fn; },
@@ -283,3 +284,187 @@ for (const action of ["track", "inventory", "player", "navigation", "seek"]) {
     assert.equal(page.peek(), undefined);
   });
 }
+
+function sendXHR({ page, state }, type, payload) {
+  const xhr = new page.XMLHttpRequest();
+  xhr.open("GET", url);
+  xhr.responseType = type;
+  state.body = payload;
+  xhr.send();
+  return xhr;
+}
+
+// Synthetic JSON3 with window metadata, styling, offsets and an empty append.
+const pb3 = {
+  wireMagic: "pb3",
+  events: [
+    { id: 1, wpWinPosId: 0, wsWinStyleId: 1 },
+    { ...cue, wWinId: 1, segs: [{ utf8: "secret ", pPenId: 1 }, { utf8: "phrase", tOffsetMs: 50 }] },
+    { aAppend: 1, wWinId: 1, segs: [{ utf8: "\n" }] },
+    { tStartMs: 0, dDurationMs: 250, segs: [{ utf8: "first" }] }
+  ]
+};
+const pb3Text = JSON.stringify(pb3);
+const bytes = text => new TextEncoder().encode(text).buffer;
+
+for (const [type, payload] of [
+  ["", pb3Text], ["text", "\uFEFF" + pb3Text], ["json", pb3],
+  ["arraybuffer", bytes(pb3Text)], ["blob", new Blob([pb3Text])]
+]) {
+  test("native JSON3 XHR via " + (type || "default text") + " preserves response and deduplicates", async () => {
+    const fixture = sparse();
+    const { page, logs, count, requests } = fixture;
+    const xhr = sendXHR(fixture, type, payload);
+    await flush();
+    assert.equal(xhr.response, payload);
+    const saved = page.peek();
+    assert.deepEqual(JSON.parse(JSON.stringify(saved ?? null)), [
+      { startMs: 0, durationMs: 250, text: "first" },
+      { startMs: 300, durationMs: 1200, text: "secret phrase" }
+    ]);
+    assert.equal(count("xhr_response_" + (type || "text")), 1);
+    assert.equal(count("parsed_cue_count"), 1);
+    assert.ok(logs.some(([, event, n]) => event === "parsed_cue_count" && n === 2));
+    sendXHR(fixture, "json", pb3);
+    assert.equal(page.peek(), saved);
+    assert.equal(count("duplicate_response_ignored"), 1);
+    assert.equal(count("invalid_response"), 0);
+    assert.deepEqual(requests, [url, url]);
+    assert.equal(logs.filter(([, event, n]) => event === "extension_timedtext_requests" && n === 0).length, 2);
+    assert.doesNotMatch(JSON.stringify(logs), /PRIVATE|TOKEN|https|secret|phrase|sig=|pot=|wireMagic/);
+  });
+}
+
+test("canonical decimal millisecond strings normalize to the same safe integer cues", async () => {
+  const { page, state, count } = setup();
+  state.body = JSON.stringify({ wireMagic: "pb3", events: [
+    { ...cue, tStartMs: "300", dDurationMs: "1200" }
+  ] });
+  await page.fetch(url);
+  await flush();
+  assert.equal(page.peek()?.[0].startMs, 300);
+  assert.equal(page.peek()[0].durationMs, 1200);
+  state.body = body;
+  await page.fetch(url);
+  await flush();
+  assert.equal(count("duplicate_response_ignored"), 1);
+});
+
+const withBadCue = fields => ({ events: [cue, { ...cue, ...fields }] });
+for (const [reason, type, payload] of [
+  ["unsupported_response_type", "document", pb3],
+  ["xhr_json_unavailable", "json", null],
+  ["json_parse_failed", "text", '{"secret":"PRIVATE"'],
+  ["empty_response", "text", ""],
+  ["utf8_decode_failed", "arraybuffer", Uint8Array.of(0xff).buffer],
+  ["invalid_binary_response", "blob", null],
+  ["invalid_events", "json", { events: "PRIVATE" }],
+  ["invalid_event", "json", { events: [cue, null] }],
+  ["invalid_segments", "json", withBadCue({ segs: {} })],
+  ["invalid_segment_text", "json", withBadCue({ segs: [{ utf8: "secret" }, null] })],
+  ["no_text_cues", "json", { events: [{ wpWinPosId: 0 }, { segs: [{ utf8: "\n" }] }] }],
+  ["missing_start_ms", "json", withBadCue({ tStartMs: undefined })],
+  ["missing_duration_ms", "json", withBadCue({ dDurationMs: undefined })],
+  ["invalid_start_ms", "json", withBadCue({ tStartMs: "9007199254740992" })],
+  ["invalid_duration_ms", "json", withBadCue({ dDurationMs: "0.3" })],
+  ["zero_duration_ms", "json", withBadCue({ dDurationMs: "0" })],
+  ["cue_end_overflow", "json", withBadCue({ tStartMs: Number.MAX_SAFE_INTEGER })],
+  ["event_count_limit", "json", { events: Array(40001).fill({}) }],
+  ["segment_count_limit", "json", withBadCue({ segs: Array(4097).fill({ utf8: "" }) })],
+  ["cue_text_limit", "json", withBadCue({ segs: [{ utf8: "x".repeat(16384) }, { utf8: "x" }] })],
+  ["total_text_limit", "json", { events: Array(101).fill({ ...cue, segs: [{ utf8: "x".repeat(10000) }] }) }],
+  ["cue_count_limit", "json", { events: Array(20001).fill(cue) }]
+]) {
+  test("XHR rejection preserves prior snapshot and reports only " + reason, async () => {
+    const fixture = sparse();
+    const { page, logs, requests } = fixture;
+    sendXHR(fixture, "json", pb3);
+    const saved = page.peek();
+    assert.ok(saved);
+    logs.length = 0;
+    sendXHR(fixture, type, payload);
+    await flush();
+    assert.equal(page.peek(), saved);
+    assert.deepEqual(requests, [url, url]);
+    const expected = ["missing_track_identity_metadata", "fallback_identity_accepted",
+      "native_response_detected", "extension_timedtext_requests"];
+    if (type !== "document") expected.push("xhr_response_" + type);
+    expected.push("invalid_response", reason);
+    assert.deepEqual(logs, expected.map(event =>
+      ["[KYS native]", event, event === "extension_timedtext_requests" ? 0 : 1]));
+  });
+}
+
+test("only canonical integer strings are accepted for timing", () => {
+  const fixture = setup();
+  const bad = [null, [], true, -1, 0.1, "", " 1", "01", "+1", "-1", "1e3", "1.0", "1\n"];
+  for (const tStartMs of bad) sendXHR(fixture, "json", withBadCue({ tStartMs }));
+  assert.equal(fixture.count("invalid_start_ms"), bad.length);
+  assert.equal(fixture.page.peek(), undefined);
+});
+
+test("XHR enforces the body limit before parsing text, binary or pre-decoded JSON", async () => {
+  const fixture = setup();
+  const tooLarge = 4 * 1024 * 1024 + 1;
+  sendXHR(fixture, "text", " ".repeat(tooLarge));
+  sendXHR(fixture, "arraybuffer", new ArrayBuffer(tooLarge));
+  sendXHR(fixture, "blob", new Blob([new ArrayBuffer(tooLarge)]));
+  fixture.state.contentLength = tooLarge;
+  sendXHR(fixture, "json", pb3);
+  fixture.state.contentLength = null;
+  fixture.state.loaded = tooLarge;
+  sendXHR(fixture, "json", pb3);
+  await flush();
+  assert.equal(fixture.count("body_size_limit"), 5);
+  assert.equal(fixture.count("invalid_response"), 5);
+  assert.equal(fixture.page.peek(), undefined);
+});
+
+test("XHR read exceptions and unknown response types cannot become diagnostic values", async () => {
+  const fixture = setup();
+  const unreadable = new Blob([body]);
+  unreadable.arrayBuffer = async () => { throw new Error(url + body); };
+  sendXHR(fixture, "blob", unreadable);
+  sendXHR(fixture, "PRIVATE", pb3);
+  await flush();
+  assert.equal(fixture.count("response_read_failed"), 1);
+  assert.equal(fixture.count("unsupported_response_type"), 1);
+  assert.doesNotMatch(JSON.stringify(fixture.logs), /PRIVATE|TOKEN|https|secret|phrase|sig=|pot=/);
+});
+
+for (const action of ["navigation", "seek", "track", "player"]) {
+  test("delayed Blob decode rechecks ownership after " + action, async () => {
+    const fixture = sparse();
+    const { page, emit, replace, state, requests, count } = fixture;
+    const blob = new Blob([pb3Text]);
+    const pending = Promise.withResolvers();
+    blob.arrayBuffer = () => pending.promise;
+    sendXHR(fixture, "blob", blob);
+    assert.equal(count("xhr_response_blob"), 1);
+    if (action === "navigation") { emit("yt-navigate-start"); emit("yt-navigate-finish"); }
+    if (action === "seek") emit("seeking");
+    if (action === "track") state.track.kind = "asr";
+    if (action === "player") replace();
+    pending.resolve(bytes(pb3Text));
+    await flush();
+    assert.equal(page.peek(), undefined);
+    assert.equal(count("video_or_track_mismatch"), 1);
+    assert.deepEqual(requests, [url]);
+  });
+}
+
+test("slow Blob cannot replace a newer valid response in the same session", async () => {
+  const fixture = sparse();
+  const blob = new Blob([pb3Text]);
+  const pending = Promise.withResolvers();
+  blob.arrayBuffer = () => pending.promise;
+  sendXHR(fixture, "blob", blob);
+  sendXHR(fixture, "text", body);
+  const saved = fixture.page.peek();
+  assert.equal(saved.length, 1);
+  pending.resolve(bytes(pb3Text));
+  await flush();
+  assert.equal(fixture.page.peek(), saved);
+  assert.equal(fixture.count("caption_track_acquired"), 1);
+  assert.equal(fixture.count("stale_response_ignored"), 1);
+});
