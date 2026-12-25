@@ -718,3 +718,28 @@ for (const action of ["navigation", "manual selection", "manual track appears", 
     assert.equal(count("caption_track_acquired"), 1);
   });
 }
+
+test("ASR-only accepts the empty active name observed in Chrome", async () => {
+  const { state, page, count, requests } = asrOnly();
+  state.track = { languageCode: "en", kind: "asr", name: "",
+    baseUrl: undefined, vssId: undefined, translationLanguage: undefined };
+  await page.fetch(asrUrl);
+  await flush();
+  assert.equal(count("asr_fallback_invalid_selection"), 0);
+  assert.equal(count("asr_only_identity_accepted"), 1);
+  assert.equal(page.peek()?.length, 1);
+  assert.deepEqual(requests, [asrUrl]);
+});
+
+for (const [type, name] of Object.entries({
+  nonempty: "PRIVATE", whitespace: " \t ", numeric: 0, boolean: false, array: [], object: {}
+})) {
+  test("ASR-only rejects " + type + " active name", async () => {
+    const { state, page, count } = asrOnly();
+    state.track.name = name;
+    await page.fetch(asrUrl);
+    await flush();
+    assert.equal(count("asr_fallback_invalid_selection"), 1);
+    assert.equal(page.peek(), undefined);
+  });
+}

@@ -78,7 +78,7 @@
         asrTrace.reason = "asr_fallback_invalid_selection";
       }
       if (typeof lang !== "string" || !/^en(?:-[a-z0-9]+)*$/i.test(lang) ||
-          track.baseUrl != null || track.vssId != null || track.name != null ||
+          track.baseUrl != null || track.vssId != null || (track.name != null && track.name !== "") ||
           track.translationLanguage != null) return;
     }
     const visible = empty ? ASR_ONLY : uniqueTrack(list, video, lang, kind, trace);
