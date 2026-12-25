@@ -623,3 +623,98 @@ for (const action of ["manual switch", "navigation", "inventory change", "visibl
     assert.equal(count("asr_fallback_session_changed"), 1);
   });
 }
+
+function asrOnly() {
+  const fixture = omittedAsr();
+  fixture.state.list = [];
+  fixture.state.inventory.shift();
+  return fixture;
+}
+
+test("empty visible array and singleton English ASR inventory accept native fetch and XHR once", async () => {
+  const { page, requests, count, logs } = asrOnly();
+  await page.fetch(asrUrl);
+  await flush();
+  const saved = page.peek();
+  assert.equal(saved?.length, 1);
+  const xhr = new page.XMLHttpRequest();
+  xhr.open("GET", asrUrl);
+  xhr.send();
+  assert.equal(page.peek(), saved);
+  assert.equal(count("asr_only_identity_accepted"), 2);
+  assert.equal(count("caption_track_acquired"), 1);
+  assert.equal(count("duplicate_response_ignored"), 1);
+  assert.deepEqual(requests, [asrUrl, asrUrl]);
+  assert.doesNotMatch(JSON.stringify(logs), /PRIVATE|TOKEN|https|secret|phrase|a\.en/);
+});
+
+for (const [reason, change, address = asrUrl] of [
+  ["duplicate", s => s.inventory.push({ ...s.inventory[0] })],
+  ["missing inventory", s => delete s.response.captions],
+  ["wrong video", s => s.response.videoDetails.videoId = "two"],
+  ["missing ID", s => delete s.inventory[0].vssId],
+  ["manual ID", s => s.inventory[0].vssId = ".en"],
+  ["missing URL", s => delete s.inventory[0].baseUrl],
+  ["malformed URL", s => s.inventory[0].baseUrl = "PRIVATE"],
+  ["manual URL", s => s.inventory[0].baseUrl = url],
+  ["translated URL", s => s.inventory[0].baseUrl += "&tlang=en"],
+  ["named URL", s => s.inventory[0].baseUrl += "&name=PRIVATE"],
+  ["regional selection", s => s.track.languageCode = "en-US"],
+  ["missing inventory kind", s => delete s.inventory[0].kind],
+  ["manual request", () => {}, url],
+  ["manual response", s => s.finalUrl = url],
+  ["redirected video", s => s.finalUrl = asrUrl.replace("one", "two")]
+]) {
+  test("ASR-only rejects " + reason, async () => {
+    const { state, page, count, requests, logs } = asrOnly();
+    change(state);
+    await page.fetch(address);
+    await flush();
+    assert.equal(page.peek(), undefined);
+    assert.equal(count("asr_only_identity_rejected"), 1);
+    assert.equal(count("asr_only_identity_accepted"), 0);
+    assert.deepEqual(requests, [address]);
+    assert.doesNotMatch(JSON.stringify(logs), /PRIVATE|TOKEN|https|secret|phrase|a\.en/);
+  });
+}
+
+for (const [reason, change] of Object.entries({
+  "absent list": s => delete s.list,
+  "array-like list": s => s.list = { length: 0 },
+  "invalid entry": s => s.list = [null],
+  "implicit kind": s => delete s.track.kind,
+  "manual selection": s => s.track.kind = "",
+  "translated selection": s => s.track.translationLanguage = { languageCode: "en" },
+  "named selection": s => s.track.name = "PRIVATE"
+})) {
+  test("ASR-only fallback unavailable for " + reason, async () => {
+    const { state, page, count } = asrOnly();
+    change(state);
+    await page.fetch(asrUrl);
+    await flush();
+    assert.equal(page.peek(), undefined);
+    assert.equal(count("asr_only_identity_accepted"), 0);
+  });
+}
+
+for (const action of ["navigation", "manual selection", "manual track appears", "inventory loss"]) {
+  test("ASR-only drops cache and pending response on " + action, async () => {
+    const { state, page, emit, count } = asrOnly();
+    await page.fetch(asrUrl);
+    await flush();
+    assert.ok(page.peek());
+    const pending = page.fetch(asrUrl);
+    if (action === "navigation") { emit("yt-navigate-start"); emit("yt-navigate-finish"); }
+    if (action === "manual selection") state.track.kind = "";
+    if (action === "manual track appears") {
+      state.list = omittedAsr().state.list;
+      state.inventory.push(...state.list);
+    }
+    if (action === "inventory loss") state.inventory.pop();
+    await pending;
+    await flush();
+    assert.equal(page.peek(), undefined);
+    assert.equal(count("asr_only_identity_rejected"), 1);
+    assert.equal(count("caption_track_acquired"), 1);
+  });
+}

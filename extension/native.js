@@ -30,6 +30,7 @@
     return JSON.stringify([video, lang, kind, name]);
   }
 
+  const ASR_ONLY = Symbol("ASR-only empty list");
   const OMITTED_ASR = Symbol("omitted ASR");
 
   // The UI list can omit tracks. Independently verify the video-bound inventory.
@@ -69,19 +70,40 @@
     if (asrTrace) asrTrace.reason = "asr_fallback_invalid_selection";
     if (track.name || (kind !== "" && kind !== "asr")) return;
     if (asrTrace) asrTrace.reason = "asr_fallback_invalid_visible_list";
-    const visible = uniqueTrack(player.getOption("captions", "tracklist"), video, lang, kind, trace);
+    const list = player.getOption("captions", "tracklist");
+    const empty = kind === "asr" && Array.isArray(list) && list.length === 0;
+    if (empty) {
+      if (asrTrace) {
+        asrTrace.empty = true;
+        asrTrace.reason = "asr_fallback_invalid_selection";
+      }
+      if (typeof lang !== "string" || !/^en(?:-[a-z0-9]+)*$/i.test(lang) ||
+          track.baseUrl != null || track.vssId != null || track.name != null ||
+          track.translationLanguage != null) return;
+    }
+    const visible = empty ? ASR_ONLY : uniqueTrack(list, video, lang, kind, trace);
     if (visible === undefined) return;
     if (asrTrace) asrTrace.reason = "asr_fallback_video_mismatch";
     const response = player.getPlayerResponse();
     if (response?.videoDetails?.videoId !== video) return;
     const inventory = response.captions?.playerCaptionsTracklistRenderer?.captionTracks;
     if (asrTrace) asrTrace.reason = "asr_fallback_invalid_inventory";
+    // An empty UI list provides no corroboration. Only trust a singleton inventory.
+    if (empty) {
+      if (!Array.isArray(inventory) || !inventory.length) return;
+      if (inventory.length > 1) {
+        if (asrTrace) asrTrace.reason = "asr_fallback_invalid_visible_list";
+        return;
+      }
+      if (inventory[0]?.translationLanguage != null ||
+          typeof inventory[0]?.baseUrl !== "string") return;
+    }
     const full = uniqueTrack(inventory, video, lang, kind, trace);
     if (!full || full === OMITTED_ASR || (!full.baseUrl && !full.vssId)) return;
-    if (visible === OMITTED_ASR) {
+    if (empty || visible === OMITTED_ASR) {
       // With no visible ASR match, require both independent inventory identifiers.
       if (!full.baseUrl || !full.vssId) return;
-      return OMITTED_ASR;
+      return visible;
     }
     return JSON.stringify([visible.vssId, !!visible.baseUrl, full.vssId, !!full.baseUrl]);
   }
@@ -136,6 +158,7 @@
       const owner = current(trace);
       if (trace.fallback) {
         report("missing_track_identity_metadata");
+        if (trace.empty && (!owner || owner.key !== key)) report("asr_only_identity_rejected");
         if (trace.reason && !owner) report(trace.reason);
         if (owner?.asrFallback && owner.key !== key) report("asr_fallback_request_mismatch");
         report(owner && owner.key === key ? "fallback_identity_accepted" : "fallback_identity_rejected");
@@ -150,16 +173,19 @@
     const owned = ticket.owner && ticket.owner === current({}) && ticket.key === ticket.owner.key;
     try {
       if (owned && identity(new URL(finalUrl)) === ticket.key) {
-        if (ticket.owner.evidence === OMITTED_ASR) report("asr_fallback_omitted_track_accepted");
+        if (ticket.owner.evidence === ASR_ONLY) report("asr_only_identity_accepted");
+        else if (ticket.owner.evidence === OMITTED_ASR) report("asr_fallback_omitted_track_accepted");
         else if (ticket.owner.asrFallback) report("asr_fallback_identity_accepted");
         // Fetch clones and Blobs can finish reading out of response order.
         ticket.order = ++ticket.owner.received;
         return true;
       }
     } catch {
+      if (ticket.owner?.evidence === ASR_ONLY) report("asr_only_identity_rejected");
       if (ticket.owner?.asrFallback) report("asr_fallback_response_mismatch");
       return invalid("invalid_response_identity");
     }
+    if (ticket.owner?.evidence === ASR_ONLY) report("asr_only_identity_rejected");
     if (ticket.owner?.asrFallback) {
       report(owned ? "asr_fallback_response_mismatch" : "asr_fallback_session_changed");
     }
