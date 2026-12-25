@@ -30,10 +30,13 @@
     return JSON.stringify([video, lang, kind, name]);
   }
 
+  const OMITTED_ASR = Symbol("omitted ASR");
+
   // The UI list can omit tracks. Independently verify the video-bound inventory.
   function uniqueTrack(list, video, lang, kind, trace) {
     if (!Array.isArray(list)) return;
     let match;
+    let manualCount = 0;
     for (const item of list) {
       if (typeof item?.languageCode !== "string" || !item.languageCode) return;
       if (item.languageCode.toLowerCase() !== lang.toLowerCase()) continue;
@@ -47,6 +50,7 @@
           (item.vssId && item.vssId !== expected) ||
           (item.baseUrl && identity(new URL(item.baseUrl)) !== key) ||
           (item.name && !item.baseUrl)) return;
+      if (type === "") manualCount++;
       if (type !== kind) continue;
       if (match) {
         if (trace) report("ambiguous_track_identity");
@@ -54,19 +58,31 @@
       }
       match = item;
     }
+    // Only a completed scan can establish omission. Invalid lists return undefined.
+    if (!match && kind === "asr" && manualCount === 1) return OMITTED_ASR;
     return match;
   }
 
   function fallbackIdentity(player, video, track, trace) {
     const { languageCode: lang, kind } = track;
+    const asrTrace = kind === "asr" ? trace : undefined;
+    if (asrTrace) asrTrace.reason = "asr_fallback_invalid_selection";
     if (track.name || (kind !== "" && kind !== "asr")) return;
+    if (asrTrace) asrTrace.reason = "asr_fallback_invalid_visible_list";
     const visible = uniqueTrack(player.getOption("captions", "tracklist"), video, lang, kind, trace);
-    if (!visible) return;
+    if (visible === undefined) return;
+    if (asrTrace) asrTrace.reason = "asr_fallback_video_mismatch";
     const response = player.getPlayerResponse();
     if (response?.videoDetails?.videoId !== video) return;
     const inventory = response.captions?.playerCaptionsTracklistRenderer?.captionTracks;
+    if (asrTrace) asrTrace.reason = "asr_fallback_invalid_inventory";
     const full = uniqueTrack(inventory, video, lang, kind, trace);
-    if (!full || (!full.baseUrl && !full.vssId)) return;
+    if (!full || full === OMITTED_ASR || (!full.baseUrl && !full.vssId)) return;
+    if (visible === OMITTED_ASR) {
+      // With no visible ASR match, require both independent inventory identifiers.
+      if (!full.baseUrl || !full.vssId) return;
+      return OMITTED_ASR;
+    }
     return JSON.stringify([visible.vssId, !!visible.baseUrl, full.vssId, !!full.baseUrl]);
   }
 
@@ -99,7 +115,8 @@
           if (session?.player !== player || session.media !== media ||
               session.key !== key || session.id !== id || session.evidence !== evidence) {
             reset();
-            session = { player, media, key, id, evidence, received: 0, accepted: 0 };
+            session = { player, media, key, id, evidence,
+              asrFallback: !!evidence && kind === "asr", received: 0, accepted: 0 };
           }
           return session;
         }
@@ -119,6 +136,8 @@
       const owner = current(trace);
       if (trace.fallback) {
         report("missing_track_identity_metadata");
+        if (trace.reason && !owner) report(trace.reason);
+        if (owner?.asrFallback && owner.key !== key) report("asr_fallback_request_mismatch");
         report(owner && owner.key === key ? "fallback_identity_accepted" : "fallback_identity_rejected");
       }
       return { key, owner: owner?.key === key ? owner : undefined };
@@ -128,14 +147,22 @@
   function matches(ticket, finalUrl) {
     report("native_response_detected");
     report("extension_timedtext_requests", 0);
+    const owned = ticket.owner && ticket.owner === current({}) && ticket.key === ticket.owner.key;
     try {
-      if (ticket.owner && ticket.owner === current({}) && ticket.key === ticket.owner.key &&
-          identity(new URL(finalUrl)) === ticket.key) {
+      if (owned && identity(new URL(finalUrl)) === ticket.key) {
+        if (ticket.owner.evidence === OMITTED_ASR) report("asr_fallback_omitted_track_accepted");
+        else if (ticket.owner.asrFallback) report("asr_fallback_identity_accepted");
         // Fetch clones and Blobs can finish reading out of response order.
         ticket.order = ++ticket.owner.received;
         return true;
       }
-    } catch { return invalid("invalid_response_identity"); }
+    } catch {
+      if (ticket.owner?.asrFallback) report("asr_fallback_response_mismatch");
+      return invalid("invalid_response_identity");
+    }
+    if (ticket.owner?.asrFallback) {
+      report(owned ? "asr_fallback_response_mismatch" : "asr_fallback_session_changed");
+    }
     if (ticket.owner?.evidence) report("fallback_identity_rejected");
     report("video_or_track_mismatch");
     return false;
@@ -214,7 +241,10 @@
 
   function ingest(ticket, body) {
     const { owner, order } = ticket;
-    if (owner !== current()) return report("video_or_track_mismatch");
+    if (owner !== current()) {
+      if (owner.asrFallback) report("asr_fallback_session_changed");
+      return report("video_or_track_mismatch");
+    }
     if (order < owner.accepted) return report("stale_response_ignored");
     if (typeof body === "string") {
       if (body.length > MAX_BODY) return invalid("body_size_limit");

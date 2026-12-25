@@ -559,3 +559,67 @@ test("a cue cannot borrow timing from its prototype", () => {
   assert.equal(fixture.page.peek()[0].startMs, 300);
   assert.equal(fixture.count("skipped_missing_duration_count"), 1);
 });
+
+const asrUrl = url + "&kind=asr";
+
+function omittedAsr() {
+  const fixture = sparse();
+  const { state } = fixture;
+  state.track.kind = "asr";
+  state.list = [{ ...state.inventory[0] }];
+  state.inventory.push({ ...state.track, baseUrl: asrUrl, vssId: "a.en" });
+  state.finalUrl = asrUrl;
+  return fixture;
+}
+
+test("explicit ASR omitted from the manual-only list uses both inventory identifiers", async () => {
+  const { page, requests, count, logs } = omittedAsr();
+  await page.fetch(asrUrl);
+  await flush();
+  assert.equal(page.peek()?.length, 1);
+  assert.equal(count("asr_fallback_omitted_track_accepted"), 1);
+  assert.deepEqual(requests, [asrUrl]);
+  assert.doesNotMatch(JSON.stringify(logs), /PRIVATE|TOKEN|https|secret|phrase|a\.en/);
+});
+
+for (const [reason, change, diagnostic, address = asrUrl] of [
+  ["duplicate ASR", s => s.inventory.push({ ...s.inventory[1] }), "invalid_inventory"],
+  ["missing URL", s => delete s.inventory[1].baseUrl, "invalid_inventory"],
+  ["missing ID", s => delete s.inventory[1].vssId, "invalid_inventory"],
+  ["manual URL", s => s.inventory[1].baseUrl = url, "invalid_inventory"],
+  ["wrong video", s => s.response.videoDetails.videoId = "two", "video_mismatch"],
+  ["empty list", s => s.list = [], "invalid_visible_list"],
+  ["conflicting visible ID", s => s.list[0].vssId = "a.en", "invalid_visible_list"],
+  ["invalid visible ASR", s => s.list.push({ ...s.track, baseUrl: url }), "invalid_visible_list"],
+  ["manual request", () => {}, "request_mismatch", url],
+  ["regional request", () => {}, "request_mismatch", asrUrl.replace("lang=en", "lang=en-US")],
+  ["manual response", s => s.finalUrl = url, "response_mismatch"],
+  ["translated response", s => s.finalUrl += "&tlang=en", "response_mismatch"]
+]) {
+  test("omitted ASR rejects " + reason, async () => {
+    const { page, state, requests, logs, count } = omittedAsr();
+    change(state);
+    await page.fetch(address);
+    await flush();
+    assert.equal(page.peek(), undefined);
+    assert.equal(count("asr_fallback_" + diagnostic), 1);
+    assert.equal(count("asr_fallback_omitted_track_accepted"), 0);
+    assert.deepEqual(requests, [address]);
+    assert.doesNotMatch(JSON.stringify(logs), /PRIVATE|TOKEN|https|secret|phrase|a\.en/);
+  });
+}
+
+for (const action of ["manual switch", "navigation", "inventory change", "visible ASR appears"]) {
+  test("pending omitted ASR loses ownership on " + action, async () => {
+    const { page, state, emit, count } = omittedAsr();
+    const pending = page.fetch(asrUrl);
+    if (action === "manual switch") state.track.kind = "";
+    if (action === "navigation") { emit("yt-navigate-start"); emit("yt-navigate-finish"); }
+    if (action === "inventory change") state.inventory.pop();
+    if (action === "visible ASR appears") state.list.push({ ...state.track });
+    await pending;
+    await flush();
+    assert.equal(page.peek(), undefined);
+    assert.equal(count("asr_fallback_session_changed"), 1);
+  });
+}
